@@ -17,6 +17,11 @@ fn project(tag: &str) -> (PathBuf, Value) {
         "[project]\nname = \"demo\"\nlang = \"rust\"\n",
     )
     .unwrap();
+    std::fs::write(
+        d.join("contract/account.toml"),
+        c.get("account").and_then(Value::as_str).unwrap(),
+    )
+    .unwrap();
     for (name, body) in c.get("models").and_then(Value::as_object).unwrap() {
         std::fs::write(
             d.join(format!("contract/models/{name}.toml")),
@@ -64,7 +69,24 @@ fn shared_case() {
             );
         }
         let hidden = sh.fields.iter().any(|f| f.hidden);
-        assert_eq!(src.contains("Debug"), !hidden, "{src}");
+        let head = &src[..src
+            .find(&format!("pub struct {} {{", sh.type_name))
+            .unwrap()];
+        if hidden {
+            assert!(
+                !head.lines().next_back().unwrap_or("").contains("Debug"),
+                "{src}"
+            );
+        }
+        for r in &sh.relations {
+            assert!(
+                src.contains(&format!("    pub {}: Option<", r.name)),
+                "{src}"
+            );
+        }
+        for s in &sh.seams {
+            assert!(src.contains(&format!("pub fn seam_{}(", s.name)), "{src}");
+        }
     }
 }
 

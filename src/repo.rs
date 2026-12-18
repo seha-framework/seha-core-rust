@@ -39,6 +39,32 @@ pub trait Store: Send + Sync {
     ) -> Result<Row, Fail>;
     fn update(&self, id: &Value, input: &BTreeMap<String, Value>) -> Result<Row, Fail>;
     fn delete(&self, id: &Value) -> Result<Row, Fail>;
+    /// list with relations and named filters; only a local repository has them.
+    fn list_vein(&self, _q: &ListQuery, _v: &Vein) -> Result<(Vec<Row>, String), Fail> {
+        Err(Fail::fault(
+            "with and seam need a model of this unit".to_string(),
+        ))
+    }
+    fn find_with(&self, _id: &Value, _with: &[String]) -> Result<Row, Fail> {
+        Err(Fail::fault("with needs a model of this unit".to_string()))
+    }
+}
+
+/// The paging part of a list.
+pub struct ListQuery<'a> {
+    pub filter: &'a BTreeMap<String, Value>,
+    pub order: &'a str,
+    pub desc: bool,
+    pub cursor: &'a str,
+    pub limit: i64,
+}
+
+/// Relations to load and named filters with their arguments.
+#[derive(Default, Clone)]
+pub struct Vein {
+    pub with: Vec<String>,
+    pub seams: Vec<String>,
+    pub args: BTreeMap<String, Value>,
 }
 
 impl Store for Repo {
@@ -71,6 +97,14 @@ impl Store for Repo {
 
     fn delete(&self, id: &Value) -> Result<Row, Fail> {
         Repo::delete(self, id)
+    }
+
+    fn list_vein(&self, q: &ListQuery, v: &Vein) -> Result<(Vec<Row>, String), Fail> {
+        Repo::list_with(self, q, v)
+    }
+
+    fn find_with(&self, id: &Value, with: &[String]) -> Result<Row, Fail> {
+        Repo::find_with(self, id, with)
     }
 }
 
@@ -152,7 +186,64 @@ struct Cursor {
 }
 
 /// The repository of one model.
+fn marks(n: usize) -> String {
+    vec!["?"; n].join(", ")
+}
+
+fn seam_sql(op: &str) -> &'static str {
+    match op {
+        "eq" => "=",
+        "ne" => "!=",
+        "lt" => "<",
+        "le" => "<=",
+        "gt" => ">",
+        _ => ">=",
+    }
+}
+
+fn match_key(v: &Value) -> String {
+    match v {
+        Value::Str(s) => format!("s{}", s.to_lowercase()),
+        other => format!("n{}", json::encode(other)),
+    }
+}
+
+/// Distinct non-null values of col, sorted.
+fn keys(rows: &[Row], col: &str) -> Vec<Value> {
+    let mut seen: BTreeMap<String, Value> = BTreeMap::new();
+    for row in rows {
+        let v = match row.get(col) {
+            None | Some(Value::Null) => continue,
+            Some(Value::Str(s)) => Value::Str(s.to_lowercase()),
+            Some(v) => v.clone(),
+        };
+        seen.entry(match_key(&v)).or_insert(v);
+    }
+    let mut vals: Vec<Value> = seen.into_values().collect();
+    if vals.iter().all(|v| matches!(v, Value::Int(_))) {
+        vals.sort_by_key(|v| v.as_int().unwrap_or(0));
+    } else {
+        vals.sort_by_key(|v| match v {
+            Value::Str(s) => s.clone(),
+            other => json::encode(other),
+        });
+    }
+    vals
+}
+
+fn bind(kind: &str, v: Value) -> Value {
+    match v {
+        Value::Array(a) => Value::Array(a.into_iter().map(|x| bind(kind, x)).collect()),
+        Value::Str(s) if kind == "timestamp" => match parse_time(&s) {
+            Some(ns) => Value::Str(stamp(ns)),
+            None => Value::Str(s),
+        },
+        v => v,
+    }
+}
+
 pub struct Repo {
+    models: Set,
     m: Model,
     name: String,
     db: Arc<dyn Db>,
@@ -197,6 +288,7 @@ impl Repo {
             q(&m.table)
         );
         Ok(Repo {
+            models: set.clone(),
             serial: m.key == "serial",
             m,
             name: name.to_string(),
@@ -303,6 +395,20 @@ impl Repo {
         cursor: &str,
         limit: i64,
     ) -> Result<(Vec<Row>, String), Fail> {
+        let q = ListQuery {
+            filter,
+            order,
+            desc,
+            cursor,
+            limit,
+        };
+        self.list_with(&q, &Vein::default())
+    }
+
+    /// list, then the named seams and relations.
+    pub fn list_with(&self, lq: &ListQuery, vein: &Vein) -> Result<(Vec<Row>, String), Fail> {
+        let (filter, order, desc, cursor, limit) =
+            (lq.filter, lq.order, lq.desc, lq.cursor, lq.limit);
         let order = if order.is_empty() { "id" } else { order };
         if order != "id" && !self.m.order.iter().any(|o| o == order) {
             return Err(invalid("/order", "enum"));
@@ -319,6 +425,28 @@ impl Repo {
             }
             conds.push(format!("{} = ?", q(k)));
             params.push(v.clone());
+        }
+        self.check_with(&vein.with)?;
+        for (col, op, v) in self.apply_seams(&vein.seams, &vein.args)? {
+            match (op.as_str(), v) {
+                ("null", v) => conds.push(format!(
+                    "{}{}",
+                    q(&col),
+                    if v == Value::Bool(true) {
+                        " IS NULL"
+                    } else {
+                        " IS NOT NULL"
+                    }
+                )),
+                ("in", Value::Array(a)) => {
+                    conds.push(format!("{} IN ({})", q(&col), marks(a.len())));
+                    params.extend(a);
+                }
+                (op, v) => {
+                    conds.push(format!("{} {} ?", q(&col), seam_sql(op)));
+                    params.push(v);
+                }
+            }
         }
         let (op, dir) = if desc { ("<", "DESC") } else { (">", "ASC") };
         if !cursor.is_empty() {
@@ -367,7 +495,192 @@ impl Repo {
                 last.get("id").unwrap_or(&Value::Null),
             );
         }
+        self.load(&mut rows, &vein.with)?;
         Ok((rows, next))
+    }
+
+    /// find followed by load.
+    pub fn find_with(&self, id: &Value, with: &[String]) -> Result<Row, Fail> {
+        let mut rows = vec![self.find(id)?];
+        if !with.is_empty() {
+            self.load(&mut rows, with)?;
+        }
+        Ok(rows.remove(0))
+    }
+
+    /// Adds the named relations to rows: one query per relation, whatever
+    /// the number of rows, relations in name order.
+    pub fn load(&self, rows: &mut [Row], with: &[String]) -> Result<(), Fail> {
+        for name in self.check_with(with)? {
+            let bel = crate::vein::belongs(&self.m)
+                .get(&name)
+                .map(|f| (*f).clone());
+            match bel {
+                Some(f) => self.load_belongs(rows, &name, &f)?,
+                None => {
+                    let h = crate::vein::has_named(&self.m, &name)
+                        .cloned()
+                        .expect("checked");
+                    self.load_has(rows, &h)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_with(&self, with: &[String]) -> Result<Vec<String>, Fail> {
+        let mut names = with.to_vec();
+        names.sort();
+        let bel = crate::vein::belongs(&self.m);
+        for (i, name) in names.iter().enumerate() {
+            if i > 0 && names[i - 1] == *name {
+                return Err(invalid("/with", "unique"));
+            }
+            let ok = match bel.get(name) {
+                Some(f) if f.model == "account" => crate::vein::account_view(&self.m).is_some(),
+                Some(f) => self
+                    .models
+                    .0
+                    .get(&f.model)
+                    .is_some_and(|c| c.unit == self.m.unit),
+                None => false,
+            };
+            if !ok && crate::vein::has_named(&self.m, name).is_none() {
+                return Err(invalid("/with", "enum"));
+            }
+        }
+        Ok(names)
+    }
+
+    fn child(&self, set: &Set, name: &str) -> Result<Repo, Fail> {
+        Repo::new(set, name, self.db.clone(), &self.key).map_err(Fail::fault)
+    }
+
+    fn load_belongs(
+        &self,
+        rows: &mut [Row],
+        name: &str,
+        f: &crate::model::Field,
+    ) -> Result<(), Fail> {
+        let ids = keys(rows, &f.name);
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let c = if f.model == "account" {
+            let mut s = Set::default();
+            s.0.insert(
+                "account".into(),
+                crate::vein::account_view(&self.m).expect("checked"),
+            );
+            self.child(&s, "account")?
+        } else {
+            self.child(&self.models, &f.model)?
+        };
+        let sql = format!(
+            "{} WHERE \"id\" IN ({}) ORDER BY \"id\" ASC",
+            c.select,
+            marks(ids.len())
+        );
+        let mut found = BTreeMap::new();
+        for raw in c.db.select(&sql, &ids)? {
+            let r = c.row(&raw);
+            found.insert(match_key(r.get("id").unwrap_or(&Value::Null)), r);
+        }
+        for row in rows.iter_mut() {
+            let hit = row
+                .get(&f.name)
+                .and_then(|v| found.get(&match_key(v)))
+                .cloned();
+            if let Some(r) = hit {
+                row.insert(name.to_string(), Value::Object(r));
+            }
+        }
+        Ok(())
+    }
+
+    fn load_has(&self, rows: &mut [Row], h: &crate::vein::Has) -> Result<(), Fail> {
+        for row in rows.iter_mut() {
+            row.insert(h.name.clone(), Value::Array(Vec::new()));
+        }
+        let ids = keys(rows, "id");
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let c = self.child(&self.models, &h.model)?;
+        let cols = c.cols.iter().map(|x| q(x)).collect::<Vec<_>>().join(", ");
+        let mut order = format!("{} ASC", q(&h.order));
+        if h.order != "id" {
+            order += ", \"id\" ASC";
+        }
+        let by = q(&h.by);
+        let sql = format!(
+            "SELECT {cols} FROM (SELECT {cols}, ROW_NUMBER() OVER (PARTITION BY {by} ORDER BY {order}) AS \"seha_rank\" FROM {} WHERE {by} IN ({})) AS \"seha_part\" WHERE \"seha_rank\" <= {} ORDER BY {by} ASC, \"seha_rank\" ASC",
+            q(&c.m.table),
+            marks(ids.len()),
+            h.limit.unwrap_or(crate::vein::HAS_LIMIT)
+        );
+        let mut by_parent: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+        for raw in c.db.select(&sql, &ids)? {
+            let r = c.row(&raw);
+            let k = match_key(r.get(&h.by).unwrap_or(&Value::Null));
+            by_parent.entry(k).or_default().push(Value::Object(r));
+        }
+        for row in rows.iter_mut() {
+            let k = match_key(row.get("id").unwrap_or(&Value::Null));
+            if let Some(list) = by_parent.get(&k) {
+                row.insert(h.name.clone(), Value::Array(list.clone()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks the seams and their arguments; the conditions to add.
+    fn apply_seams(
+        &self,
+        names: &[String],
+        args: &BTreeMap<String, Value>,
+    ) -> Result<Vec<(String, String, Value)>, Fail> {
+        if names.is_empty() && args.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut names = names.to_vec();
+        names.sort();
+        for (i, n) in names.iter().enumerate() {
+            if (i > 0 && names[i - 1] == *n) || crate::vein::seam_named(&self.m, n).is_none() {
+                return Err(invalid("/seam", "enum"));
+            }
+        }
+        let params = crate::vein::seam_params(&self.models, &self.m, &names)
+            .map_err(|_| invalid("/seam", "enum"))?;
+        if let Some(k) = args.keys().find(|k| !params.contains_key(*k)) {
+            return Err(invalid(&format!("/{k}"), "unknown_field"));
+        }
+        let mut values = BTreeMap::new();
+        for (k, c) in &params {
+            let Some(a) = args.get(k) else {
+                return Err(invalid(&format!("/{k}"), "required"));
+            };
+            let f = crate::vein::column(&self.m, &c.field).flatten();
+            let v = crate::vein::cond_value(&self.models, &self.m, f, &c.field, &c.op, a)
+                .map_err(|_| invalid(&format!("/{k}"), "type"))?;
+            values.insert(k.clone(), v);
+        }
+        let mut out = Vec::new();
+        for n in &names {
+            let s = crate::vein::seam_named(&self.m, n).expect("checked");
+            let conds = crate::vein::seam_conds(&self.models, &self.m, s)
+                .map_err(|_| invalid("/seam", "enum"))?;
+            for c in conds {
+                let v = if c.param.is_empty() {
+                    c.value
+                } else {
+                    values[&c.param].clone()
+                };
+                let t = self.types.get(&c.field).cloned().unwrap_or_default();
+                out.push((c.field, c.op, bind(&t, v)));
+            }
+        }
+        Ok(out)
     }
 
     fn values(

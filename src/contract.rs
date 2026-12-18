@@ -209,7 +209,9 @@ fn parse_path(
 }
 
 pub const ACTIONS: [&str; 5] = ["index", "show", "create", "update", "delete"];
-const RESOURCE_KEYS: [&str; 9] = [
+const RESOURCE_KEYS: [&str; 11] = [
+    "with",
+    "seam",
     "name",
     "model",
     "path",
@@ -221,6 +223,23 @@ const RESOURCE_KEYS: [&str; 9] = [
     "actions",
 ];
 static RESOURCE: LazyLock<Regex> = LazyLock::new(|| re(r"^[a-z][a-z0-9_]*$"));
+
+/// "+a+b" for the sorted names; None when a name repeats or the value is not a list of names.
+fn suffix(v: Option<&Value>) -> Option<String> {
+    let Some(v) = v else {
+        return Some(String::new());
+    };
+    let mut names: Vec<String> = v
+        .as_array()?
+        .iter()
+        .map(|x| x.as_str().map(str::to_string))
+        .collect::<Option<_>>()?;
+    names.sort();
+    if names.windows(2).any(|w| w[0] == w[1]) {
+        return None;
+    }
+    Some(names.iter().map(|n| format!("+{n}")).collect())
+}
 
 /// The routes of one [[resource]]: index, show, create, update, delete of a model.
 fn expand(rs: &Table, models: &model::Set) -> Result<Vec<Value>, Error> {
@@ -287,6 +306,17 @@ fn expand(rs: &Table, models: &model::Set) -> Result<Vec<Value>, Error> {
             return fail("scopes.%s: no such action", &[a]);
         }
     }
+    let rels = suffix(rs.get("with"));
+    let seams = suffix(rs.get("seam"));
+    let (Some(rels), Some(seams)) = (rels, seams) else {
+        return fail("with and seam: repeated name", &[]);
+    };
+    if !rels.is_empty() && !want.contains("index") && !want.contains("show") {
+        return fail("with needs the index or show action", &[]);
+    }
+    if !seams.is_empty() && !want.contains("index") {
+        return fail("seam needs the index action", &[]);
+    }
     let id_param = Value::object([(
         "id",
         Value::from(if m.key == "serial" { "int" } else { "uuid" }),
@@ -314,14 +344,23 @@ fn expand(rs: &Table, models: &model::Set) -> Result<Vec<Value>, Error> {
             "index" => {
                 set("method", "GET".into());
                 set("path", path.into());
-                set("query", refm("query"));
-                set("output", refm("list"));
+                set(
+                    "query",
+                    Value::from(model::reference(model_name, "query") + &seams),
+                );
+                set(
+                    "output",
+                    Value::from(model::reference(model_name, "list") + &rels),
+                );
             }
             "show" => {
                 set("method", "GET".into());
                 set("path", format!("{path}/{{id}}").into());
                 set("params", id_param.clone());
-                set("output", refm(""));
+                set(
+                    "output",
+                    Value::from(model::reference(model_name, "") + &rels),
+                );
             }
             "create" => {
                 set("method", "POST".into());
@@ -660,6 +699,10 @@ pub struct Resource {
     pub actions: Vec<String>,
     /// HTML pages rather than API routes.
     pub page: bool,
+    /// Relations loaded by index and show, sorted.
+    pub with: Vec<String>,
+    /// Named filters applied by index, sorted.
+    pub seams: Vec<String>,
 }
 
 fn decode_segment(p: &str) -> Option<String> {
@@ -734,7 +777,23 @@ impl Contract {
                         })
                         .unwrap_or_default();
                     let path = s("path");
+                    let names = |k: &str| {
+                        let mut v: Vec<String> = rs
+                            .get(k)
+                            .and_then(Value::as_array)
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_string)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        v.sort();
+                        v
+                    };
                     c.resources.push(Resource {
+                        with: names("with"),
+                        seams: names("seam"),
                         name: s("name"),
                         model: s("model"),
                         actions: ACTIONS

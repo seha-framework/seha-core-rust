@@ -19,7 +19,9 @@ pub const TEXT_MAX: i64 = 65535;
 static NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z][a-z0-9_]{0,62}$").unwrap());
 const RESERVED: [&str; 3] = ["id", "created_at", "updated_at"];
 const TYPES: [&str; 7] = ["string", "text", "int", "bool", "timestamp", "enum", "ref"];
-const MODEL_KEYS: [&str; 9] = [
+const MODEL_KEYS: [&str; 11] = [
+    "has",
+    "seam",
     "model",
     "table",
     "key",
@@ -30,7 +32,8 @@ const MODEL_KEYS: [&str; 9] = [
     "verified_by",
     "field",
 ];
-const FIELD_KEYS: [&str; 17] = [
+const FIELD_KEYS: [&str; 18] = [
+    "public",
     "name",
     "type",
     "length",
@@ -82,6 +85,8 @@ pub struct Field {
     pub secret: bool,
     pub readonly: bool,
     pub index: bool,
+    /// Shown to relations; only in contract/account.toml.
+    pub public: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -95,6 +100,10 @@ pub struct Model {
     pub unit: String,
     pub verified_by: String,
     pub fields: Vec<Field>,
+    pub has: Vec<crate::vein::Has>,
+    pub seams: Vec<crate::vein::Seam>,
+    /// The fields contract/account.toml adds to accounts.
+    pub account: Vec<Field>,
 }
 
 /// The models of a project, by name.
@@ -143,6 +152,7 @@ impl Field {
             secret: flag(d.get("secret")),
             readonly: flag(d.get("readonly")),
             index: flag(d.get("index")),
+            public: flag(d.get("public")),
         }
     }
 
@@ -300,6 +310,27 @@ pub fn parse(raw: &[u8]) -> Result<Model, Error> {
         );
         tables.push(f.clone());
     }
+    for (table, allowed) in [
+        ("has", &["name", "model", "by", "order", "limit"][..]),
+        ("seam", &["name", "where"][..]),
+    ] {
+        match d.get(table) {
+            None => {}
+            Some(Value::Array(a)) => {
+                for x in a {
+                    match x {
+                        Value::Object(o) => unknown.extend(
+                            o.keys()
+                                .filter(|k| !allowed.contains(&k.as_str()))
+                                .map(|k| format!("{table}.{k}")),
+                        ),
+                        _ => unknown.push(format!("{table}.")),
+                    }
+                }
+            }
+            Some(_) => unknown.push(table.to_string()),
+        }
+    }
     if !unknown.is_empty() {
         return err("unknown keys: %s", &[&unknown.join(", ")]);
     }
@@ -322,6 +353,9 @@ pub fn parse(raw: &[u8]) -> Result<Model, Error> {
         unit: s(d.get("unit")),
         verified_by: s(d.get("verified_by")),
         fields: Vec::new(),
+        has: crate::vein::Has::list(d.get("has")),
+        seams: crate::vein::Seam::list(d.get("seam")),
+        account: Vec::new(),
     };
     let mut errs = Vec::new();
     if !NAME.is_match(&m.name) || m.name.starts_with("seha_") {
@@ -350,6 +384,12 @@ pub fn parse(raw: &[u8]) -> Result<Model, Error> {
         let mut f = Field::from(raw);
         if let Err(e) = f.validate() {
             errs.push(tf("field %s: %w", &[&f.name, &e]));
+        }
+        if f.public {
+            errs.push(tf(
+                "field %s: public is accepted only in contract/account.toml",
+                &[&f.name],
+            ));
         }
         if !seen.insert(f.name.clone()) {
             errs.push(tf("field %s: declared twice", &[&f.name]));
@@ -387,6 +427,114 @@ pub fn parse(raw: &[u8]) -> Result<Model, Error> {
     Ok(m)
 }
 
+const ACCOUNT_RESERVED: [&str; 5] = ["id", "email", "password_hash", "scopes", "disabled"];
+
+/// The fields contract/account.toml adds to accounts; none when the file is absent.
+pub fn load_account(root: &Path) -> Result<Vec<Field>, Error> {
+    let p = root.join("contract").join("account.toml");
+    let Ok(raw) = std::fs::read(&p) else {
+        return Ok(Vec::new());
+    };
+    parse_account(&raw).map_err(|e| Error(tf("contract/account.toml: %w", &[&e])))
+}
+
+pub fn parse_account(raw: &[u8]) -> Result<Vec<Field>, Error> {
+    let doc = toml::parse(raw).map_err(|e| Error(e.0))?;
+    let d = doc.as_object().cloned().unwrap_or_default();
+    let mut unknown: Vec<String> = d.keys().filter(|k| *k != "field").cloned().collect();
+    let tables: Vec<BTreeMap<String, Value>> = d
+        .get("field")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(|x| x.as_object().cloned()).collect())
+        .unwrap_or_default();
+    for f in &tables {
+        unknown.extend(
+            f.keys()
+                .filter(|k| !FIELD_KEYS.contains(&k.as_str()))
+                .map(|k| format!("field.{k}")),
+        );
+    }
+    if !unknown.is_empty() {
+        unknown.sort();
+        return err("unknown keys: %s", &[&unknown.join(", ")]);
+    }
+    let mut errs = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for raw in &tables {
+        let mut f = Field::from(raw);
+        if ACCOUNT_RESERVED.contains(&f.name.as_str()) {
+            errs.push(tf("field %s: reserved by the account", &[&f.name]));
+        } else if f.kind == "ref" {
+            errs.push(tf("field %s: an account field cannot be a ref", &[&f.name]));
+        } else if f.public && (f.secret || f.unique) {
+            errs.push(tf(
+                "field %s: a public field cannot be secret or unique",
+                &[&f.name],
+            ));
+        } else if f.required && f.default.is_none() {
+            errs.push(tf(
+                "field %s: a required account field needs a default",
+                &[&f.name],
+            ));
+        } else if !seen.insert(f.name.clone()) {
+            errs.push(tf("field %s: declared twice", &[&f.name]));
+        } else if let Err(e) = f.validate() {
+            errs.push(tf("field %s: %w", &[&f.name, &e]));
+        }
+        out.push(f);
+    }
+    if !errs.is_empty() {
+        return Err(Error(errs.join("\n")));
+    }
+    Ok(out)
+}
+
+/// The stratum that adds the given account fields to accounts.
+pub fn account_stratum_toml(added: &[Field], id: &str) -> String {
+    let q = json::quote;
+    let mut out = format!(
+        "# Generated by lode cut account from contract/account.toml.\nid          = {}\ndescription = {}\nreversible  = true\n",
+        q(id),
+        q("Account columns")
+    );
+    for f in added {
+        let (typ, len) = match f.kind.as_str() {
+            "string" => ("string", f.length),
+            "enum" => ("string", 64),
+            "text" => ("text", 0),
+            "int" => ("bigint", 0),
+            "bool" => ("boolean", 0),
+            _ => ("timestamp", 0),
+        };
+        let mut parts = vec![
+            format!("name = {}", q(&f.name)),
+            format!("type = {}", q(typ)),
+        ];
+        if len > 0 {
+            parts.push(format!("length = {len}"));
+        }
+        if !f.required && f.default.is_none() {
+            parts.push("nullable = true".into());
+        }
+        if f.secret {
+            parts.push("secret = true".into());
+        }
+        match &f.default {
+            Some(Value::Str(v)) => parts.push(format!("default = {}", q(v))),
+            Some(Value::Bool(b)) => parts.push(format!("default = {b}")),
+            Some(Value::Int(n)) => parts.push(format!("default = {n}")),
+            _ => {}
+        }
+        out.push_str(&format!(
+            "\n[[op]]\nadd_column = {}\ncolumn = {{ {} }}\n",
+            q("accounts"),
+            parts.join(", ")
+        ));
+    }
+    out
+}
+
 /// The contract name of a derived schema: "model:post", "model:post.create".
 pub fn reference(model: &str, kind: &str) -> String {
     if kind.is_empty() {
@@ -399,8 +547,28 @@ pub fn reference(model: &str, kind: &str) -> String {
 /// Splits "model:post.create" into ("post", "create").
 pub fn parse_ref(r: &str) -> Option<(String, String)> {
     let rest = r.strip_prefix("model:")?;
-    let (model, kind) = rest.split_once('.').unwrap_or((rest, ""));
-    (KINDS.contains(&kind) && NAME.is_match(model)).then(|| (model.to_string(), kind.to_string()))
+    let (main, extra) = match rest.split_once('+') {
+        Some((m, e)) => (m, Some(e)),
+        None => (rest, None),
+    };
+    let (model, kind) = main.split_once('.').unwrap_or((main, ""));
+    if !KINDS.contains(&kind) || !NAME.is_match(model) {
+        return None;
+    }
+    let Some(extra) = extra else {
+        return Some((model.to_string(), kind.to_string()));
+    };
+    if !["", "list", "query"].contains(&kind) {
+        return None;
+    }
+    let mut prev = "";
+    for x in extra.split('+') {
+        if !NAME.is_match(x) || x <= prev {
+            return None;
+        }
+        prev = x;
+    }
+    Some((model.to_string(), format!("{kind}+{extra}")))
 }
 
 fn obj(fields: Vec<(&str, Value)>) -> Value {
@@ -411,6 +579,7 @@ impl Set {
     /// Reads every model of <root>/contract/models. A missing folder is an empty set.
     pub fn load(root: &Path) -> Result<Set, Error> {
         let dir = root.join("contract").join("models");
+        let account = load_account(root)?;
         let Ok(rd) = std::fs::read_dir(&dir) else {
             return Ok(Set::default());
         };
@@ -441,7 +610,8 @@ impl Set {
                 }
             });
             match m {
-                Ok(m) => {
+                Ok(mut m) => {
+                    m.account = account.clone();
                     set.0.insert(m.name.clone(), m);
                 }
                 Err(e) => errs.push(tf("model %s: %w", &[&stem, &e])),
@@ -492,10 +662,17 @@ impl Set {
                 );
             }
         }
+        let mut errs = Vec::new();
+        for m in self.0.values() {
+            errs.extend(crate::vein::check(self, m, &NAME, &RESERVED));
+        }
+        if !errs.is_empty() {
+            return Err(Error(errs.join("\n")));
+        }
         Ok(())
     }
 
-    fn key_schema(&self, target: &str) -> Value {
+    pub(crate) fn key_schema(&self, target: &str) -> Value {
         if self.0.get(target).is_some_and(|m| m.key == "serial") {
             obj(vec![("type", "integer".into()), ("minimum", Value::Int(1))])
         } else {
@@ -503,7 +680,7 @@ impl Set {
         }
     }
 
-    fn field_schema(&self, f: &Field, input: bool) -> Value {
+    pub(crate) fn field_schema(&self, f: &Field, input: bool) -> Value {
         let mut out = match f.kind.as_str() {
             "string" => {
                 let mut v = vec![
@@ -549,7 +726,11 @@ impl Set {
         out
     }
 
-    fn object(id: &str, props: BTreeMap<String, Value>, mut required: Vec<String>) -> Value {
+    pub(crate) fn object(
+        id: &str,
+        props: BTreeMap<String, Value>,
+        mut required: Vec<String>,
+    ) -> Value {
         required.sort();
         obj(vec![
             ("$id", id.into()),
@@ -568,6 +749,10 @@ impl Set {
         let Some(m) = self.0.get(name) else {
             return err("unknown model %q", &[&name]);
         };
+        if let Some((base, rest)) = kind.split_once('+') {
+            let extra: Vec<String> = rest.split('+').map(str::to_string).collect();
+            return crate::vein::schema(self, name, base, &extra);
+        }
         let id = reference(name, kind);
         let mut props = BTreeMap::new();
         let mut required = Vec::new();

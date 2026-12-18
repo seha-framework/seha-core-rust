@@ -28,5 +28,6 @@ pub mod typed;
 pub mod unit;
 pub mod value;
 pub mod vault;
+pub mod vein;
 
 pub use value::Value;

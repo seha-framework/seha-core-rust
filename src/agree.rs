@@ -103,26 +103,10 @@ pub fn disagreements(set: &Set, all: &[Stratum]) -> Vec<Disagreement> {
         for want in wanted(set, name) {
             let col = s(&want, "name").to_string();
             seen.push(col.clone());
-            let Some(got) = t.get(&col) else {
-                out.push(d(name, &col, "missing", ""));
-                continue;
-            };
-            let int = |c: &Value, k: &str| c.get(k).and_then(Value::as_int).unwrap_or(0);
-            let od = |c: &Value| match s(c, "on_delete") {
-                "" => "restrict".to_string(),
-                x => x.to_string(),
-            };
-            let primary = b(got, "primary");
-            let refs = s(&want, "references");
-            if s(got, "type") != s(&want, "type")
-                || int(got, "length") != int(&want, "length")
-                || primary != b(&want, "primary")
-                || b(got, "unique") != b(&want, "unique")
-                || (b(got, "nullable") && !primary) != b(&want, "nullable")
-                || s(got, "references") != refs
-                || (!refs.is_empty() && od(got) != od(&want))
-            {
-                out.push(d(name, &col, "differs", ""));
+            match t.get(&col) {
+                None => out.push(d(name, &col, "missing", "")),
+                Some(got) if differs(got, &want) => out.push(d(name, &col, "differs", "")),
+                Some(_) => {}
             }
         }
         for c in t.keys() {
@@ -131,7 +115,59 @@ pub fn disagreements(set: &Set, all: &[Stratum]) -> Vec<Disagreement> {
             }
         }
     }
+    let account = set
+        .0
+        .values()
+        .next()
+        .map(|m| m.account.clone())
+        .unwrap_or_default();
+    if !account.is_empty() {
+        if sql_only || by_sql.get("accounts").copied().unwrap_or(false) {
+            out.push(d("account", "", "sql", "accounts"));
+        } else if let Some(t) = tables.get("accounts") {
+            let mut view = Set::default();
+            view.0.insert(
+                "account".into(),
+                crate::model::Model {
+                    name: "account".into(),
+                    table: "accounts".into(),
+                    key: "uuid".into(),
+                    fields: account,
+                    ..Default::default()
+                },
+            );
+            for want in wanted(&view, "account").into_iter().skip(1) {
+                let col = s(&want, "name").to_string();
+                match t.get(&col) {
+                    None => out.push(d("account", &col, "missing", "")),
+                    Some(got) if differs(got, &want) => {
+                        out.push(d("account", &col, "differs", ""));
+                    }
+                    Some(_) => {}
+                }
+            }
+        } else {
+            out.push(d("account", "", "no_table", "accounts"));
+        }
+    }
     out
+}
+
+fn differs(got: &Value, want: &Value) -> bool {
+    let int = |c: &Value, k: &str| c.get(k).and_then(Value::as_int).unwrap_or(0);
+    let od = |c: &Value| match s(c, "on_delete") {
+        "" => "restrict".to_string(),
+        x => x.to_string(),
+    };
+    let primary = b(got, "primary");
+    let refs = s(want, "references");
+    s(got, "type") != s(want, "type")
+        || int(got, "length") != int(want, "length")
+        || primary != b(want, "primary")
+        || b(got, "unique") != b(want, "unique")
+        || (b(got, "nullable") && !primary) != b(want, "nullable")
+        || s(got, "references") != refs
+        || (!refs.is_empty() && od(got) != od(want))
 }
 
 /// The disagreements as messages for the person who runs the check.

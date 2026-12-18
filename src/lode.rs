@@ -1550,7 +1550,7 @@ fn deposit(root: &Path, args: &[String]) -> u8 {
     0
 }
 
-const CUT_USAGE: &str = "usage:\n  lode cut route <id> --method M --path /v1/... --access public|session|scope\n                [--scopes a:b,c:d] [--reason \"...\"] [--rate 10/min/ip] [--status 201]\n  lode cut gallery <model>\n  lode cut handler <id>\n  lode cut model <name> --field name:type[:option...] [--field ...]\n  lode cut model <name> --sync\n  lode cut controller <resource> [--model m] [--page] [--path /...] [--access public|session|scope]\n                [--reason \"...\"] [--write-reason \"...\"] [--actions index,show,create,update,delete]";
+const CUT_USAGE: &str = "usage:\n  lode cut route <id> --method M --path /v1/... --access public|session|scope\n                [--scopes a:b,c:d] [--reason \"...\"] [--rate 10/min/ip] [--status 201]\n  lode cut gallery <model>\n  lode cut handler <id>\n  lode cut model <name> --field name:type[:option...] [--field ...]\n  lode cut model <name> --sync\n  lode cut account --field name:type[:option...] [--field ...]\n  lode cut controller <resource> [--model m] [--page] [--path /...] [--access public|session|scope]\n                [--reason \"...\"] [--write-reason \"...\"] [--actions index,show,create,update,delete]";
 
 /// Reads `--key value` pairs; flags listed in `bare` take no value. None on
 /// an unknown key, a missing value or a positional argument.
@@ -1580,6 +1580,14 @@ fn cut(root: &Path, args: &[String]) -> u8 {
     let usage = || {
         eprintln!("{}", t(CUT_USAGE));
         2
+    };
+    let args: Vec<String> = if args.first().map(String::as_str) == Some("account") {
+        ["model".to_string(), "account".to_string()]
+            .into_iter()
+            .chain(args[1..].iter().cloned())
+            .collect()
+    } else {
+        args.to_vec()
     };
     let (Some(kind), Some(name)) = (args.first(), args.get(1)) else {
         return usage();
@@ -1627,7 +1635,11 @@ fn cut(root: &Path, args: &[String]) -> u8 {
                 .filter(|c| c.is_ascii_digit() || *c == 'T')
                 .map(|c| if c == 'T' { '_' } else { c })
                 .collect();
-            crate::cut::model(root, name, &fields, &stamp)
+            if name == "account" {
+                crate::cut::account(root, &fields, &stamp)
+            } else {
+                crate::cut::model(root, name, &fields, &stamp)
+            }
         }
         "controller" => {
             let keys = [

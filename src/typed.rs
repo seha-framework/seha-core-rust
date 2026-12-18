@@ -40,19 +40,43 @@ pub struct FieldShape {
     pub hidden: bool,
 }
 
+/// A relation, absent until loaded; fields only for the account view.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RelShape {
+    pub name: String,
+    pub type_name: String,
+    pub many: bool,
+    pub fields: Vec<FieldShape>,
+}
+
+/// A seam parameter; list for the "in" operator.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParamShape {
+    pub name: String,
+    pub kind: &'static str,
+    pub list: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeamShape {
+    pub name: String,
+    pub params: Vec<ParamShape>,
+}
+
 /// What the typed code of a model holds, the same in every core: the key,
-/// the declared fields, then the timestamps.
+/// the declared fields, then the timestamps; relations and seams sorted.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Shape {
     pub type_name: String,
     pub table: String,
     pub fields: Vec<FieldShape>,
+    pub relations: Vec<RelShape>,
+    pub seams: Vec<SeamShape>,
 }
 
-impl Shape {
-    pub fn to_value(&self) -> Value {
-        let fields = self
-            .fields
+fn fields_value(fields: &[FieldShape]) -> Value {
+    Value::Array(
+        fields
             .iter()
             .map(|f| {
                 Value::object([
@@ -62,11 +86,61 @@ impl Shape {
                     ("hidden", Value::Bool(f.hidden)),
                 ])
             })
+            .collect(),
+    )
+}
+
+fn kind(set: &Set, f: &crate::model::Field) -> &'static str {
+    match f.kind.as_str() {
+        "int" => "int",
+        "bool" => "bool",
+        "timestamp" => "time",
+        "ref" if set.0.get(&f.model).is_some_and(|r| r.key == "serial") => "int",
+        _ => "string",
+    }
+}
+
+impl Shape {
+    pub fn to_value(&self) -> Value {
+        let rels = self
+            .relations
+            .iter()
+            .map(|r| {
+                Value::object([
+                    ("name", Value::from(r.name.as_str())),
+                    ("type", Value::from(r.type_name.as_str())),
+                    ("many", Value::Bool(r.many)),
+                    ("fields", fields_value(&r.fields)),
+                ])
+            })
+            .collect();
+        let seams = self
+            .seams
+            .iter()
+            .map(|s| {
+                let params = s
+                    .params
+                    .iter()
+                    .map(|p| {
+                        Value::object([
+                            ("name", Value::from(p.name.as_str())),
+                            ("kind", Value::from(p.kind)),
+                            ("list", Value::Bool(p.list)),
+                        ])
+                    })
+                    .collect();
+                Value::object([
+                    ("name", Value::from(s.name.as_str())),
+                    ("params", Value::Array(params)),
+                ])
+            })
             .collect();
         Value::object([
             ("type", Value::from(self.type_name.as_str())),
             ("table", Value::from(self.table.as_str())),
-            ("fields", Value::Array(fields)),
+            ("fields", fields_value(&self.fields)),
+            ("relations", Value::Array(rels)),
+            ("seams", Value::Array(seams)),
         ])
     }
 }
@@ -82,16 +156,9 @@ pub fn shape(set: &Set, name: &str) -> Option<Shape> {
     let key = if m.key == "serial" { "int" } else { "string" };
     let mut fields = vec![field("id", key, false, false)];
     for f in &m.fields {
-        let kind = match f.kind.as_str() {
-            "int" => "int",
-            "bool" => "bool",
-            "timestamp" => "time",
-            "ref" if set.0.get(&f.model).is_some_and(|r| r.key == "serial") => "int",
-            _ => "string",
-        };
         fields.push(field(
             &f.name,
-            kind,
+            kind(set, f),
             !f.required && f.default.is_none(),
             f.secret,
         ));
@@ -100,11 +167,115 @@ pub fn shape(set: &Set, name: &str) -> Option<Shape> {
         fields.push(field("created_at", "time", false, false));
         fields.push(field("updated_at", "time", false, false));
     }
+    let ty = type_name(name);
+    let bel = crate::vein::belongs(m);
+    let mut names: Vec<String> = bel.keys().cloned().collect();
+    names.extend(m.has.iter().map(|h| h.name.clone()));
+    names.sort();
+    let mut relations = Vec::new();
+    for n in names {
+        let rel = |t: String, many, fields| RelShape {
+            name: n.clone(),
+            type_name: t,
+            many,
+            fields,
+        };
+        match bel.get(&n) {
+            None => {
+                let h = crate::vein::has_named(m, &n)?;
+                relations.push(rel(type_name(&h.model), true, Vec::new()));
+            }
+            Some(f) if f.model == "account" => {
+                let Some(v) = crate::vein::account_view(m) else {
+                    continue;
+                };
+                let mut rf = vec![field("id", "string", false, false)];
+                for a in &v.fields {
+                    rf.push(field(
+                        &a.name,
+                        kind(set, a),
+                        !a.required && a.default.is_none(),
+                        false,
+                    ));
+                }
+                relations.push(rel(format!("{ty}{}", type_name(&n)), false, rf));
+            }
+            Some(f) => {
+                if set.0.get(&f.model).is_some_and(|t| t.unit == m.unit) {
+                    relations.push(rel(type_name(&f.model), false, Vec::new()));
+                }
+            }
+        }
+    }
+    let mut seam_names: Vec<String> = m.seams.iter().map(|s| s.name.clone()).collect();
+    seam_names.sort();
+    let mut seams = Vec::new();
+    for s in seam_names {
+        let Ok(params) = crate::vein::seam_params(set, m, std::slice::from_ref(&s)) else {
+            continue;
+        };
+        let params = params
+            .into_iter()
+            .map(|(p, c)| {
+                let k = match crate::vein::column(m, &c.field).flatten() {
+                    _ if c.op == "null" => "bool",
+                    Some(f) => kind(set, f),
+                    None if c.field == "id" && m.key == "serial" => "int",
+                    None if c.field == "id" => "string",
+                    None => "time",
+                };
+                ParamShape {
+                    name: p,
+                    kind: k,
+                    list: c.op == "in",
+                }
+            })
+            .collect();
+        seams.push(SeamShape { name: s, params });
+    }
     Some(Shape {
-        type_name: type_name(name),
+        type_name: ty,
         table: m.table.clone(),
         fields,
+        relations,
+        seams,
     })
+}
+
+/// Whether the type and every type it holds may derive Debug: none holds a secret.
+fn debuggable(set: &Set, name: &str, seen: &mut Vec<String>) -> bool {
+    if seen.iter().any(|s| s == name) {
+        return true;
+    }
+    seen.push(name.to_string());
+    let Some(m) = set.0.get(name) else {
+        return true;
+    };
+    if m.fields.iter().any(|f| f.secret) {
+        return false;
+    }
+    let mut targets: Vec<String> = crate::vein::belongs(m)
+        .values()
+        .filter(|f| f.model != "account")
+        .map(|f| f.model.clone())
+        .collect();
+    targets.extend(m.has.iter().map(|h| h.model.clone()));
+    targets.iter().all(|t| debuggable(set, t, seen))
+}
+
+const KEYWORDS: [&str; 39] = [
+    "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern",
+    "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub",
+    "ref", "return", "self", "static", "struct", "super", "trait", "true", "type", "unsafe", "use",
+    "where", "while", "abstract", "gen",
+];
+
+fn arg(name: &str) -> String {
+    if KEYWORDS.contains(&name) {
+        format!("{name}_")
+    } else {
+        name.to_string()
+    }
 }
 
 /// The Rust code of a model. Times are RFC 3339 text in UTC, as the core
@@ -124,7 +295,7 @@ pub fn source(set: &Set, name: &str, digest: &str) -> Option<String> {
         h = hidden.join(", ")
     );
     // A secret must not show up in debug output.
-    if hidden.is_empty() {
+    if debuggable(set, name, &mut Vec::new()) {
         b += "#[derive(Debug, Clone, PartialEq)]\n";
     } else {
         b += "#[derive(Clone, PartialEq)]\n";
@@ -143,7 +314,77 @@ pub fn source(set: &Set, name: &str, digest: &str) -> Option<String> {
         };
         b += &format!("    pub {}: {t},\n", f.name);
     }
+    let module = |t: &str| {
+        set.0
+            .keys()
+            .find(|n| type_name(n) == t)
+            .cloned()
+            .unwrap_or_default()
+    };
+    for r in &sh.relations {
+        let t = if r.fields.is_empty() {
+            format!("super::{}::{}", module(&r.type_name), r.type_name)
+        } else {
+            r.type_name.clone()
+        };
+        let t = match (r.many, r.fields.is_empty()) {
+            (true, _) => format!("Vec<{t}>"),
+            (false, true) => format!("Box<{t}>"),
+            (false, false) => t,
+        };
+        b += &format!("    pub {}: Option<{t}>,\n", r.name);
+    }
     b += "}\n";
+    let rust = |k: &str| match k {
+        "int" => "i64",
+        "bool" => "bool",
+        _ => "String",
+    };
+    for r in sh.relations.iter().filter(|r| !r.fields.is_empty()) {
+        b += &format!(
+            "\n/// The account as relation {} shows it.\n#[derive(Debug, Clone, PartialEq)]\npub struct {} {{\n",
+            r.name, r.type_name
+        );
+        for f in &r.fields {
+            let t = rust(f.kind);
+            let t = if f.optional {
+                format!("Option<{t}>")
+            } else {
+                t.to_string()
+            };
+            b += &format!("    pub {}: {t},\n", f.name);
+        }
+        b += "}\n";
+    }
+    for s in &sh.seams {
+        let mut args = Vec::new();
+        let mut vals = Vec::new();
+        for p in &s.params {
+            let t = rust(p.kind);
+            let v = match p.kind {
+                "int" => "seha_core::Value::Int",
+                "bool" => "seha_core::Value::Bool",
+                _ => "seha_core::Value::Str",
+            };
+            let a = arg(&p.name);
+            if p.list {
+                args.push(format!("{a}: Vec<{t}>"));
+                vals.push(format!(
+                    "({:?}.to_string(), seha_core::Value::Array({a}.into_iter().map({v}).collect()))",
+                    p.name
+                ));
+            } else {
+                args.push(format!("{a}: {t}"));
+                vals.push(format!("({:?}.to_string(), {v}({a}))", p.name));
+            }
+        }
+        b += &format!(
+            "\n/// The arguments of seam {n}.\npub fn seam_{n}({}) -> std::collections::BTreeMap<String, seha_core::Value> {{\n    std::collections::BTreeMap::from([{}])\n}}\n",
+            args.join(", "),
+            vals.join(", "),
+            n = s.name
+        );
+    }
     Some(b)
 }
 

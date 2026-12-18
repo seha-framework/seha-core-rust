@@ -512,7 +512,9 @@ pub struct FieldSpec {
     flags: Vec<&'static str>,
 }
 
-const FLAGS: [&str; 5] = ["required", "unique", "secret", "readonly", "index"];
+const FLAGS: [&str; 6] = [
+    "required", "unique", "secret", "readonly", "index", "public",
+];
 
 pub fn parse_field(spec: &str) -> Result<FieldSpec, String> {
     let parts: Vec<&str> = spec.split(':').collect();
@@ -586,6 +588,63 @@ pub fn model_toml(name: &str, fields: &[FieldSpec]) -> String {
         }
     }
     b
+}
+
+impl FieldSpec {
+    fn of(f: &model::Field) -> FieldSpec {
+        let flags = [
+            f.required, f.unique, f.secret, f.readonly, f.index, f.public,
+        ];
+        FieldSpec {
+            name: f.name.clone(),
+            kind: f.kind.clone(),
+            length: f.length,
+            max_length: f.max_length,
+            range: f.min.zip(f.max),
+            values: f.values.clone(),
+            model: f.model.clone(),
+            flags: FLAGS
+                .iter()
+                .zip(flags)
+                .filter(|(_, on)| *on)
+                .map(|(n, _)| *n)
+                .collect(),
+        }
+    }
+}
+
+/// Adds columns to contract/account.toml and writes their stratum. Nothing
+/// is written if a field is refused.
+pub fn account(root: &Path, specs: &[String], now: &str) -> Result<Vec<String>, String> {
+    let current = model::load_account(root).map_err(|e| e.to_string())?;
+    let added = specs
+        .iter()
+        .map(|s| parse_field(s))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut all: Vec<FieldSpec> = current.iter().map(FieldSpec::of).collect();
+    all.extend(added);
+    let full = model_toml("account", &all);
+    let mut body =
+        "# Columns added to the account; public = true lets a relation show them.\n".to_string();
+    if let Some(at) = full.find("\n[[field]]") {
+        body += &full[at..];
+    }
+    let parsed = model::parse_account(body.as_bytes()).map_err(|e| e.to_string())?;
+    let sid = format!("{now}_account_columns");
+    let files = vec![
+        "contract/account.toml".to_string(),
+        format!("data/strata/{sid}/strata.toml"),
+    ];
+    let stratum = model::account_stratum_toml(&parsed[current.len()..], &sid);
+    Journal::run(root, |j| {
+        if current.is_empty() {
+            j.create(&files[0], &body)?;
+        } else {
+            j.rewrite(&files[0], &body)?;
+        }
+        j.create(&files[1], &stratum)?;
+        Ok(files.clone())
+    })
 }
 
 /// Writes contract/models/<name>.toml and its first stratum. `now` is a UTC

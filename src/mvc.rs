@@ -9,7 +9,7 @@ use crate::contract::ACTIONS;
 use crate::gateway::{Call, Fail, Kernel};
 use crate::i18n::tf;
 use crate::model::Model;
-use crate::repo::{DEFAULT_LIMIT, Db, Repo, Store};
+use crate::repo::{DEFAULT_LIMIT, Db, ListQuery, Repo, Store, Vein};
 use crate::value::Value;
 
 /// One action: the validated call in, data out.
@@ -112,6 +112,26 @@ pub fn mount_units(
             }
         }
         let model = &c.models.0[&rs.model];
+        if (!rs.with.is_empty() || !rs.seams.is_empty()) && !model.unit.is_empty() {
+            errs.push(tf(
+                "resource %s: with and seam need a model of this unit",
+                &[&rs.name],
+            ));
+            continue;
+        }
+        let params = match crate::vein::seam_params(&c.models, model, &rs.seams) {
+            Ok(p) => p,
+            Err(e) => {
+                errs.push(tf("resource %s: %w", &[&rs.name, &e]));
+                continue;
+            }
+        };
+        let vein = Vein {
+            with: rs.with.clone(),
+            seams: rs.seams.clone(),
+            args: BTreeMap::new(),
+        };
+        let params: Vec<String> = params.into_keys().collect();
         let mut repo: Option<Arc<dyn Store>> = None;
         for a in &rs.actions {
             let id = format!("{}.{a}", rs.name);
@@ -157,7 +177,10 @@ pub fn mount_units(
             }
             let r = repo.clone().expect("set above");
             let serial = model.key == "serial";
-            k.handle(&id, default_action(r, a, serial));
+            k.handle(
+                &id,
+                default_action(r, a, serial, vein.clone(), params.clone()),
+            );
         }
     }
     let remote = c.models.0.values().any(|m| !m.unit.is_empty());
@@ -211,6 +234,8 @@ fn default_action(
     r: Arc<dyn Store>,
     action: &str,
     serial: bool,
+    vein: Vein,
+    params: Vec<String>,
 ) -> impl Fn(&mut Call) -> Result<Value, Fail> + Send + Sync + 'static {
     let action = action.to_string();
     move |call: &mut Call| match action.as_str() {
@@ -229,13 +254,31 @@ fn default_action(
                 .remove("limit")
                 .and_then(|v| v.as_int())
                 .unwrap_or(DEFAULT_LIMIT);
-            let (rows, next) = r.list(&q, &order, desc, &cursor, limit)?;
+            let (rows, next) = if vein.with.is_empty() && vein.seams.is_empty() {
+                r.list(&q, &order, desc, &cursor, limit)?
+            } else {
+                let mut v = vein.clone();
+                for p in &params {
+                    if let Some(a) = q.remove(p) {
+                        v.args.insert(p.clone(), a);
+                    }
+                }
+                let lq = ListQuery {
+                    filter: &q,
+                    order: &order,
+                    desc,
+                    cursor: &cursor,
+                    limit,
+                };
+                r.list_vein(&lq, &v)?
+            };
             call.paginate(&next, limit);
             Ok(Value::object([(
                 "items",
                 Value::Array(rows.into_iter().map(row).collect()),
             )]))
         }
+        "show" if !vein.with.is_empty() => r.find_with(&ident(call, serial)?, &vein.with).map(row),
         "show" => r.find(&ident(call, serial)?).map(row),
         "create" => r
             .create(&object(call.input.as_ref()), &BTreeMap::new())
