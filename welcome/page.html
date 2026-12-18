@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="{{Lang}}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<meta name="color-scheme" content="light dark">
+<title>{{project}}</title>
+<style>{{!css}}</style>
+<script>{{!js}}</script>
+</head>
+<body>
+<div class="bg" aria-hidden="true"><i></i><i></i><i></i></div>
+<header class="nav"><nav class="bar" aria-label="{{Menu}}">
+<a class="mark" href="#top">SEHA<span>{{project}}</span></a>
+<div class="links"><a href="#top">{{Overview}}</a><a href="#routes">{{RoutesTitle}}</a><a href="#start">{{Start}}</a></div>
+<div class="tools">
+<span class="env">{{env}}</span>
+<button class="nb ic" id="theme" type="button" aria-label="{{Night}}" title="{{Night}}"><svg class="moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 14.6A8.5 8.5 0 0 1 9.4 3.5a8.5 8.5 0 1 0 11.1 11.1z"/></svg><svg class="sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2.2M12 19.3v2.2M4.6 4.6l1.6 1.6M17.8 17.8l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.6 19.4l1.6-1.6M17.8 6.2l1.6-1.6"/></svg></button>{{#login}}
+<span class="who"><i></i><span id="who"></span></span>
+<button class="nb out-only" type="button" data-open="login">{{SignIn}}</button>{{#signup}}<button class="nb main out-only" type="button" data-open="signup">{{SignUp}}</button>{{/signup}}
+<button class="nb in-only" id="logout" type="button">{{Logout}}</button>{{/login}}
+</div>
+</nav></header>
+<main class="wrap hero" id="top">
+<p class="pill">{{Ready}}</p>
+<h1>{{project}}</h1>
+<p class="lead">{{Lead}}</p>
+<div class="actions">
+<a class="btn" href="/v1/health">{{Check}}</a>{{#login}}<button class="btn ghost out-only" type="button" data-open="{{#signup}}signup{{/signup}}{{^signup}}login{{/signup}}">{{#signup}}{{SignUp}}{{/signup}}{{^signup}}{{SignIn}}{{/signup}}</button>{{/login}}
+</div>
+<div class="session" aria-live="polite"><h3><i></i>{{SignedIn}}</h3>
+<dl><div><dt>{{Subject}}</dt><dd id="s-sub">—</dd></div><div><dt>{{Scopes}}</dt><dd id="s-scopes">—</dd></div>
+<div><dt>{{Expires}}</dt><dd id="s-exp">—</dd></div><div><dt>{{Transport}}</dt><dd>body · Bearer</dd></div></dl>
+<p>{{Memory}}</p></div>
+<div class="facts">
+<div>{{Routes}}<b>{{routes_count}}</b></div>
+<div>{{Public}}<b>{{public_count}}</b></div>
+<div>{{Core}}<b>{{core}}</b></div>
+<div>{{Address}}<b>{{addr}}</b></div>
+</div>
+</main>
+<section class="wrap sec" id="routes">
+<h2>{{RoutesTitle}}</h2>
+<div class="routes"><table>{{#routes}}
+<tr><td><span class="m {{method}}">{{method}}</span></td><td><code>{{path}}</code></td><td><span class="acc {{access}}">{{access}}</span></td><td><code>{{id}}</code></td></tr>{{/routes}}
+</table></div>
+</section>
+<section class="wrap sec" id="start">
+<h2>{{Start}}</h2>
+<div class="grid">
+<div class="card"><h3>{{S1}}</h3><div class="cw"><span><i></i><i></i><i></i></span><code>./lode strata:lay</code></div></div>
+<div class="card"><h3>{{S2}}</h3><div class="cw"><span><i></i><i></i><i></i></span><code>./lode account:new --email you@example.org</code></div></div>
+<div class="card"><h3>{{S3}}</h3><div class="cw"><span><i></i><i></i><i></i></span><code>contract/routes.toml</code><code>app/handlers/</code></div></div>
+</div>
+</section>
+<footer class="wrap"><span>{{Note}}</span><span>seha-core-{{core_id}}</span></footer>{{#login}}
+<dialog id="auth" aria-label="{{Account}}">
+<div class="dh"><b>SEHA</b><button class="x" id="close" type="button" aria-label="{{Close}}">×</button></div>
+<div class="tabs" role="tablist"><button id="t-login" type="button" role="tab" aria-selected="true">{{SignIn}}</button><button id="t-signup" type="button" role="tab" aria-selected="false">{{SignUp}}</button></div>
+<form id="f-login" novalidate>
+<label for="l-email">{{Email}}</label><input id="l-email" name="email" type="email" autocomplete="username" required maxlength="254">
+<label for="l-pw">{{Password}}</label><input id="l-pw" name="password" type="password" autocomplete="current-password" required maxlength="512">
+<button class="btn" type="submit">{{SignIn}}</button>
+</form>{{#signup}}
+<form id="f-signup" novalidate hidden>
+<label for="r-email">{{Email}}</label><input id="r-email" name="email" type="email" autocomplete="email" required maxlength="254">
+<label for="r-pw">{{Password}}</label><input id="r-pw" name="password" type="password" autocomplete="new-password" required minlength="{{min_length}}" maxlength="512">
+<p class="hint">{{PolicyHint}}</p>
+<button class="btn" type="submit">{{SignUp}}</button>
+</form>{{/signup}}{{^signup}}
+<div id="f-signup" hidden><p class="off">{{NoSignup}} <code>./lode account:new</code></p></div>{{/signup}}
+<p class="msg" id="msg" role="status"></p>
+</dialog>{{/login}}
+<script type="application/json" id="seha-t">{{!Strings}}</script>
+</body>
+</html>

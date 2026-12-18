@@ -1,0 +1,10 @@
+.DS_Store
+/var/
+/target/
+__pycache__/
+/vendor/
+/dist/
+*.sqlite
+*.sqlite-*
+*.pem
+*.key
